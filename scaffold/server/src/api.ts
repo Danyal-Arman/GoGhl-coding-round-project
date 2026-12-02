@@ -1,4 +1,5 @@
-import { type Express, type Request, type RequestHandler, type Response } from 'express';
+import express, { type Express, type Request, type RequestHandler, type Response } from 'express';
+import { randomUUID } from 'node:crypto';
 import type { Db } from 'mongodb';
 import type { Redis } from 'ioredis';
 import { ensureConversation } from './db.js';
@@ -103,6 +104,41 @@ export function registerApiRoutes(app: Express, db: Db, redis: Redis): void {
         return (Number.isFinite(timeA) ? timeA : 0) - (Number.isFinite(timeB) ? timeB : 0);
       });
       res.json({ messages });
+    }),
+  );
+
+  app.post(
+    '/api/conversations/:contact/reply',
+    express.json({ limit: '64kb' }),
+    asyncRoute(async (req, res) => {
+      const access = await authorizeWorkspace(db, req, res);
+      if (!access) return;
+      const contact = contactParam(req);
+      const text = req.body?.text;
+      if (!contact || typeof text !== 'string' || !text.trim()) {
+        res.sendStatus(400);
+        return;
+      }
+
+      const clientRef = randomUUID();
+      await ensureConversation(db, access.workspace, contact);
+      await db.collection('outbound_messages').insertOne({
+        workspace: access.workspace,
+        client_ref: clientRef,
+        contact,
+        text,
+        status: 'queued',
+        attempts: 0,
+        next_attempt_at: new Date(),
+        created_at: new Date(),
+      });
+      await recordChange(db, redis, access.workspace, {
+        type: 'message.status',
+        contact,
+        client_ref: clientRef,
+        status: 'queued',
+      });
+      res.status(202).json({ client_ref: clientRef, status: 'queued' });
     }),
   );
 
