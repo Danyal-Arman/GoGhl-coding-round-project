@@ -29,6 +29,7 @@ export const config = {
     clientSecret: env('OIDC_CLIENT_SECRET', 'dev-secret-not-for-production'),
     redirectUri: env('OIDC_REDIRECT_URI', 'http://localhost:4000/auth/callback'),
   },
+  sessionCookieSecure: env('SESSION_COOKIE_SECURE', 'false') === 'true',
   paybox: {
     url: env('PAYBOX_URL', 'http://localhost:4030'),
     secretKey: env('PAYBOX_SECRET_KEY', 'sk_test_paybox_51c0de'),

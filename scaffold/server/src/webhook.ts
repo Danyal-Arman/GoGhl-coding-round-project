@@ -1,8 +1,10 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import express, { type Express } from 'express';
 import type { Db } from 'mongodb';
+import type { Redis } from 'ioredis';
 import { config } from './config.js';
 import { ensureConversation } from './db.js';
+import { recordChange } from './realtime.js';
 
 type PigeonEvent = {
   id: string;
@@ -62,7 +64,7 @@ function parseEvent(rawBody: Buffer): PigeonEvent | undefined {
   return value as PigeonEvent;
 }
 
-export function registerPigeonWebhook(app: Express, db: Db): void {
+export function registerPigeonWebhook(app: Express, db: Db, redis: Redis): void {
   app.post(
     '/webhooks/pigeon',
     express.raw({ type: () => true, limit: '1mb', inflate: false }),
@@ -102,6 +104,10 @@ export function registerPigeonWebhook(app: Express, db: Db): void {
           return;
         }
 
+        let change:
+          | { type: 'message.inbound'; contact: string; message_id: string }
+          | { type: 'message.status'; contact: string; client_ref: string; status: string }
+          | undefined;
         if (event.type === 'message.inbound') {
           const data = event.data;
           if (
@@ -114,6 +120,7 @@ export function registerPigeonWebhook(app: Express, db: Db): void {
             return;
           }
 
+          let inserted = false;
           try {
             await db.collection('inbound_messages').insertOne({
               workspace: event.workspace,
@@ -123,10 +130,18 @@ export function registerPigeonWebhook(app: Express, db: Db): void {
               occurred_at: event['occurred_at'],
               received_at: new Date(),
             });
+            inserted = true;
           } catch (error) {
             if (!isDuplicateKeyError(error)) throw error;
           }
           await ensureConversation(db, event.workspace, data.from);
+          if (inserted) {
+            change = {
+              type: 'message.inbound',
+              contact: data.from,
+              message_id: data.message_id,
+            };
+          }
         } else if (event.type === 'message.status') {
           const data = event.data;
           if (!isRecord(data) || !isNonEmptyString(data.client_ref) || !isNonEmptyString(data.status)) {
@@ -135,7 +150,12 @@ export function registerPigeonWebhook(app: Express, db: Db): void {
           }
 
           if (data.status === 'sent' || data.status === 'delivered' || data.status === 'failed') {
-            await db.collection('outbound_messages').updateOne(
+            const outbound = db.collection('outbound_messages');
+            const existing = await outbound.findOne(
+              { workspace: event.workspace, client_ref: data.client_ref },
+              { projection: { contact: 1 } },
+            );
+            const result = await outbound.updateOne(
               {
                 workspace: event.workspace,
                 client_ref: data.client_ref,
@@ -143,6 +163,18 @@ export function registerPigeonWebhook(app: Express, db: Db): void {
               },
               { $set: { status: data.status, status_updated_at: new Date() } },
             );
+            if (
+              result.modifiedCount === 1 &&
+              existing &&
+              typeof existing.contact === 'string'
+            ) {
+              change = {
+                type: 'message.status',
+                contact: existing.contact,
+                client_ref: data.client_ref,
+                status: data.status,
+              };
+            }
           }
         } else {
           res.sendStatus(204);
@@ -161,6 +193,7 @@ export function registerPigeonWebhook(app: Express, db: Db): void {
           if (!isDuplicateKeyError(error)) throw error;
         }
 
+        if (change) await recordChange(db, redis, event.workspace, change, event.id);
         res.sendStatus(204);
       } catch (error) {
         console.error('Failed to store Pigeon webhook', error);

@@ -42,6 +42,18 @@ export async function ensureIndexes(db: Db): Promise<void> {
       { status: 1, next_attempt_at: 1, lease_until: 1, created_at: 1 },
       { name: 'outbound_queue_ready' },
     ),
+    db.collection('sessions').createIndex(
+      { expires_at: 1 },
+      { expireAfterSeconds: 0, name: 'session_expiry' },
+    ),
+    db.collection('realtime_counters').createIndex(
+      { workspace: 1 },
+      { unique: true, name: 'realtime_workspace_counter' },
+    ),
+    db.collection('realtime_events').createIndex(
+      { workspace: 1, seq: 1 },
+      { unique: true, name: 'realtime_workspace_sequence' },
+    ),
   ]);
 }
 

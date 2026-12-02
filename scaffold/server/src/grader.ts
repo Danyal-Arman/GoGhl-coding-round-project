@@ -67,7 +67,14 @@ export function registerGraderRoutes(app: Express, db: Db, redis: Redis): void {
     '/reset',
     asyncRoute(async (_req, res) => {
       await Promise.all(
-        ['conversations', 'inbound_messages', 'outbound_messages', 'webhook_events'].map((name) =>
+        [
+          'conversations',
+          'inbound_messages',
+          'outbound_messages',
+          'webhook_events',
+          'realtime_events',
+          'realtime_counters',
+        ].map((name) =>
           db.collection(name).deleteMany({}),
         ),
       );

@@ -1,6 +1,35 @@
 import { randomUUID } from 'node:crypto';
 import type { Collection, Db, Document } from 'mongodb';
+import type { Redis } from 'ioredis';
 import { config } from './config.js';
+
+const LEASE_MS = 10_000;
+const LEASE_RENEWAL_MS = 3_000;
+const REQUEST_TIMEOUT_MS = 15_000;
+
+const TAKE_RATE_TOKEN = `
+local time = redis.call('TIME')
+local now = time[1] * 1000 + math.floor(time[2] / 1000)
+local values = redis.call('HMGET', KEYS[1], 'tokens', 'updated_at')
+local tokens = tonumber(values[1])
+local updatedAt = tonumber(values[2])
+if not tokens or not updatedAt then
+  tokens = tonumber(ARGV[1])
+  updatedAt = now
+else
+  tokens = math.min(tonumber(ARGV[1]), tokens + math.max(0, now - updatedAt) * tonumber(ARGV[2]) / 1000)
+end
+if tokens >= 1 then
+  tokens = tokens - 1
+  redis.call('HSET', KEYS[1], 'tokens', tokens, 'updated_at', now)
+  redis.call('PEXPIRE', KEYS[1], 10000)
+  return 0
+end
+local wait = math.ceil((1 - tokens) * 1000 / tonumber(ARGV[2]))
+redis.call('HSET', KEYS[1], 'tokens', tokens, 'updated_at', now)
+redis.call('PEXPIRE', KEYS[1], 10000)
+return wait
+`;
 
 type OutboundMessage = Document & {
   workspace: string;
@@ -12,7 +41,19 @@ type OutboundMessage = Document & {
 };
 
 function retryDelay(attempts: number): number {
-  return Math.min(30_000, 500 * 2 ** Math.min(Math.max(attempts - 1, 0), 6));
+  const maximum = Math.min(30_000, 500 * 2 ** Math.min(Math.max(attempts - 1, 0), 6));
+  return Math.ceil(maximum / 2 + Math.random() * maximum / 2);
+}
+
+function retryAfterDelay(header: string | null): number | undefined {
+  if (!header) return undefined;
+  const seconds = Number(header);
+  if (Number.isFinite(seconds) && seconds >= 0) {
+    return seconds * 1000 + 100 + Math.random() * 200;
+  }
+  const date = Date.parse(header);
+  if (!Number.isFinite(date)) return undefined;
+  return Math.max(0, date - Date.now()) + 100 + Math.random() * 200;
 }
 
 async function scheduleRetry(
@@ -37,6 +78,7 @@ async function scheduleRetry(
 
 async function sendMessage(
   messages: Collection<OutboundMessage>,
+  redis: Redis,
   message: OutboundMessage,
   workerId: string,
 ): Promise<void> {
@@ -52,7 +94,62 @@ async function sendMessage(
     return;
   }
 
+  const controller = new AbortController();
+  let leaseLost = false;
+  const renewLease = async (): Promise<boolean> => {
+    try {
+      const result = await messages.updateOne(
+        {
+          workspace: message.workspace,
+          client_ref: message.client_ref,
+          status: 'queued',
+          lease_owner: workerId,
+        },
+        { $set: { lease_until: new Date(Date.now() + LEASE_MS) } },
+      );
+      return result.matchedCount === 1;
+    } catch (error) {
+      console.error('Failed to renew outbound lease', message.client_ref, error);
+      return false;
+    }
+  };
+  const heartbeat = setInterval(() => {
+    void renewLease().then((renewed) => {
+      if (!renewed) {
+        leaseLost = true;
+        controller.abort();
+      }
+    });
+  }, LEASE_RENEWAL_MS);
+
   try {
+    const wait = Number(
+      await redis.eval(
+        TAKE_RATE_TOKEN,
+        1,
+        `switchboard:pigeon:rate:${message.workspace}`,
+        8,
+        4,
+      ),
+    );
+    if (!Number.isFinite(wait)) throw new Error('Redis returned an invalid rate-limit delay');
+    if (wait > 0) {
+      await scheduleRetry(messages, message, workerId, wait + 10 + Math.random() * 40);
+      return;
+    }
+    if (leaseLost || !(await renewLease())) return;
+    const attempt = message.attempts + 1;
+    const attemptResult = await messages.updateOne(
+      {
+        workspace: message.workspace,
+        client_ref: message.client_ref,
+        status: 'queued',
+        lease_owner: workerId,
+      },
+      { $inc: { attempts: 1 } },
+    );
+    if (attemptResult.matchedCount !== 1) return;
+
     const response = await fetch(`${config.pigeon.url}/v1/messages`, {
       method: 'POST',
       headers: {
@@ -65,20 +162,17 @@ async function sendMessage(
         text: message.text,
         client_ref: message.client_ref,
       }),
-      signal: AbortSignal.timeout(15_000),
+      signal: AbortSignal.any([controller.signal, AbortSignal.timeout(REQUEST_TIMEOUT_MS)]),
     });
 
     if (response.status === 429) {
-      const retryAfter = Number(response.headers.get('retry-after'));
-      const delay = Number.isFinite(retryAfter) && retryAfter >= 0
-        ? Math.max(1, retryAfter) * 1000 + 100
-        : retryDelay(message.attempts);
+      const delay = retryAfterDelay(response.headers.get('retry-after')) ?? retryDelay(attempt);
       await scheduleRetry(messages, message, workerId, delay);
       return;
     }
 
     if (response.status >= 500 || response.status === 408) {
-      await scheduleRetry(messages, message, workerId, retryDelay(message.attempts));
+      await scheduleRetry(messages, message, workerId, retryDelay(attempt));
       return;
     }
 
@@ -124,12 +218,14 @@ async function sendMessage(
       },
     );
   } catch (error) {
-    console.error('Pigeon send failed; scheduling retry', message.client_ref, error);
-    await scheduleRetry(messages, message, workerId, retryDelay(message.attempts));
+    if (!leaseLost) console.error('Pigeon send failed; scheduling retry', message.client_ref, error);
+    await scheduleRetry(messages, message, workerId, retryDelay(message.attempts + 1));
+  } finally {
+    clearInterval(heartbeat);
   }
 }
 
-export function startOutboundWorker(db: Db): void {
+export function startOutboundWorker(db: Db, redis: Redis): void {
   const messages = db.collection<OutboundMessage>('outbound_messages');
   const workerId = randomUUID();
 
@@ -146,16 +242,15 @@ export function startOutboundWorker(db: Db): void {
         {
           $set: {
             lease_owner: workerId,
-            lease_until: new Date(now.getTime() + 30_000),
+            lease_until: new Date(now.getTime() + LEASE_MS),
           },
-          $inc: { attempts: 1 },
         },
         { sort: { next_attempt_at: 1, created_at: 1 }, returnDocument: 'after' },
       );
 
       if (message) {
         delay = 10;
-        await sendMessage(messages, message, workerId);
+        await sendMessage(messages, redis, message, workerId);
       }
     } catch (error) {
       console.error('Outbound worker failed', error);
