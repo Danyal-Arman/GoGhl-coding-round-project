@@ -2,6 +2,7 @@ import { createHmac, timingSafeEqual } from 'node:crypto';
 import express, { type Express } from 'express';
 import type { Db } from 'mongodb';
 import { config } from './config.js';
+import { ensureConversation } from './db.js';
 
 type PigeonEvent = {
   id: string;
@@ -125,6 +126,7 @@ export function registerPigeonWebhook(app: Express, db: Db): void {
           } catch (error) {
             if (!isDuplicateKeyError(error)) throw error;
           }
+          await ensureConversation(db, event.workspace, data.from);
         } else if (event.type === 'message.status') {
           const data = event.data;
           if (!isRecord(data) || !isNonEmptyString(data.client_ref) || !isNonEmptyString(data.status)) {
